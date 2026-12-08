@@ -22,7 +22,7 @@ type Config struct {
 	ChatwootURL       string `json:"chatwoot_url"`
 	ChatwootToken     string `json:"chatwoot_token"`
 	ChatwootAccountID int    `json:"chatwoot_account_id"`
-	ChatwootTeamID    int    `json:"chatwoot_team_id"`
+	ChatwootTeamID    int    `json:"chatwoot_team_id"` // 0 = Puxa conversas de TODOS os times do usuário
 
 	LLMAPIURL string `json:"llm_api_url"`
 	LLMAPIKey string `json:"llm_api_key"`
@@ -54,6 +54,9 @@ type ConversationMeta struct {
 			Description string `json:"description"`
 		} `json:"additional_attributes"`
 	} `json:"sender"`
+	Contact struct {
+		Name string `json:"name"`
+	} `json:"contact"`
 }
 
 type Conversation struct {
@@ -67,13 +70,13 @@ type Conversation struct {
 type MessageSender struct {
 	ID   int    `json:"id"`
 	Name string `json:"name"`
-	Type string `json:"type"` // "user" ou "agent_bot"
+	Type string `json:"type"` // "user", "agent_bot", "contact"
 }
 
 type Message struct {
 	ID          int           `json:"id"`
 	Content     string        `json:"content"`
-	MessageType int           `json:"message_type"`
+	MessageType int           `json:"message_type"` // 0 = cliente, 1 = atendente/bot, 2 = sistema
 	CreatedAt   int64         `json:"created_at"`
 	Sender      MessageSender `json:"sender"`
 }
@@ -108,11 +111,12 @@ type InternalClientItem struct {
 }
 
 type LLMOutput struct {
-	Descricao string              `json:"descricao"`
-	Motivo    string              `json:"motivo"`
-	Motivos   []string            `json:"motivos"`
-	Assuntos  map[string][]string `json:"assuntos"`
-	Rede      string              `json:"rede"`
+	NomePessoaAtendida string              `json:"nomePessoaAtendida"`
+	Descricao          string              `json:"descricao"`
+	Motivo             string              `json:"motivo"`
+	Motivos            []string            `json:"motivos"`
+	Assuntos           map[string][]string `json:"assuntos"`
+	Rede               string              `json:"rede"`
 }
 
 type OpenAIRequest struct {
@@ -172,6 +176,11 @@ type InitialInteractionInfo struct {
 	FirstAgentTime   string
 }
 
+type CycleTimestamps struct {
+	HoraChamado       time.Time
+	HoraInicioEfetivo time.Time
+}
+
 func NewStore(filepath string) (*Store, error) {
 	store := &Store{
 		filepath: filepath,
@@ -222,9 +231,8 @@ func (s *Store) Add(id int) error {
 }
 
 var (
-	cnpjPattern       = regexp.MustCompile(`\b\d{2}\.?\d{3}\.?\d{3}/?\d{4}-?\d{2}\b`)
+	cnpjPattern       = regexp.MustCompile(`(?:\d{2}\.?\d{3}\.?\d{3}/?\d{4}-?\d{2}|\b\d{14}\b)`)
 	chatwootIDFromURL = regexp.MustCompile(`/conversations/(\d+)`)
-	nameIntroPattern  = regexp.MustCompile(`(?i)\b(?:meu\s+nome\s+é|me\s+chamo|aqui\s+é|sou\s+a|sou\s+o)\s+([A-Za-zÀ-ÖØ-öø-ÿ]+)`)
 	brTz              *time.Location
 )
 
@@ -236,6 +244,29 @@ func init() {
 	}
 }
 
+func formatCNPJ(cnpj string) string {
+	reNonDigits := regexp.MustCompile(`\D`)
+	clean := reNonDigits.ReplaceAllString(cnpj, "")
+	if len(clean) != 14 {
+		return cnpj
+	}
+	return fmt.Sprintf("%s.%s.%s/%s-%s", clean[0:2], clean[2:5], clean[5:8], clean[8:12], clean[12:14])
+}
+
+func logUnregisteredCNPJ(filepath string, conversationID int, cnpj string, chatwootURL string) error {
+	f, err := os.OpenFile(filepath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	timestamp := time.Now().In(brTz).Format("2006-01-02 15:04:05")
+	entry := fmt.Sprintf("[%s] Chamado ID: %d | CNPJ: %s | Link: %s\n", timestamp, conversationID, formatCNPJ(cnpj), chatwootURL)
+
+	_, err = f.WriteString(entry)
+	return err
+}
+
 func extractCNPJ(conv Conversation, messages []Message) (string, bool) {
 	reNonDigits := regexp.MustCompile(`\D`)
 
@@ -243,12 +274,18 @@ func extractCNPJ(conv Conversation, messages []Message) (string, bool) {
 		if msg.MessageType == 2 || strings.TrimSpace(msg.Content) == "" {
 			continue
 		}
+
 		matches := cnpjPattern.FindAllString(msg.Content, -1)
 		for _, match := range matches {
 			cleaned := reNonDigits.ReplaceAllString(match, "")
 			if len(cleaned) == 14 {
 				return cleaned, true
 			}
+		}
+
+		cleanedContent := reNonDigits.ReplaceAllString(msg.Content, "")
+		if len(cleanedContent) == 14 {
+			return cleanedContent, true
 		}
 	}
 
@@ -260,52 +297,14 @@ func extractCNPJ(conv Conversation, messages []Message) (string, bool) {
 				return cleaned, true
 			}
 		}
+
+		cleanedDesc := reNonDigits.ReplaceAllString(desc, "")
+		if len(cleanedDesc) == 14 {
+			return cleanedDesc, true
+		}
 	}
 
 	return "", false
-}
-
-func resolveCustomerName(conv Conversation, messages []Message) string {
-	sortMessagesAscending(messages)
-
-	expectingName := false
-
-	for _, msg := range messages {
-		if msg.MessageType == 2 || strings.TrimSpace(msg.Content) == "" {
-			continue
-		}
-
-		if msg.MessageType == 1 {
-			if strings.Contains(strings.ToLower(msg.Content), "informe seu nome") {
-				expectingName = true
-			}
-			continue
-		}
-
-		if msg.MessageType == 0 {
-			content := strings.TrimSpace(msg.Content)
-
-			if expectingName {
-				words := strings.Fields(content)
-				if len(words) >= 1 && len(words) <= 3 && !regexp.MustCompile(`\d`).MatchString(content) {
-					return strings.Title(strings.ToLower(content))
-				}
-				expectingName = false
-			}
-
-			matches := nameIntroPattern.FindStringSubmatch(content)
-			if len(matches) > 1 {
-				return strings.Title(strings.ToLower(matches[1]))
-			}
-		}
-	}
-
-	fallbackName := strings.TrimSpace(conv.Meta.Sender.Name)
-	if fallbackName != "" {
-		return fallbackName
-	}
-
-	return "Cliente"
 }
 
 func sortMessagesAscending(messages []Message) {
@@ -314,46 +313,110 @@ func sortMessagesAscending(messages []Message) {
 	})
 }
 
-func extractFirstAgentMessageTime(conv Conversation, messages []Message) (time.Time, InitialInteractionInfo) {
+func resolveCustomerNameFinal(llmName string, conv Conversation) string {
+	cleaned := strings.TrimSpace(llmName)
+	lower := strings.ToLower(cleaned)
+
+	invalidTerms := []string{"null", "none", "", "bom dia", "boa tarde", "boa noite", "cliente", "suporte", "atendimento", "loja"}
+
+	isValid := true
+	for _, term := range invalidTerms {
+		if lower == term || strings.HasPrefix(lower, "bom dia") || strings.HasPrefix(lower, "boa tarde") || strings.HasPrefix(lower, "boa noite") {
+			isValid = false
+			break
+		}
+	}
+
+	if isValid && len(cleaned) >= 2 {
+		return strings.Title(strings.ToLower(cleaned))
+	}
+
+	if name := strings.TrimSpace(conv.Meta.Contact.Name); name != "" && !strings.Contains(strings.ToLower(name), "drogarias") {
+		return name
+	}
+
+	if name := strings.TrimSpace(conv.Meta.Sender.Name); name != "" {
+		return name
+	}
+
+	return "Cliente"
+}
+
+func calculateActiveCycleTimestamps(conv Conversation, messages []Message) (CycleTimestamps, InitialInteractionInfo) {
 	sortMessagesAscending(messages)
 
 	assigneeID := conv.Meta.Assignee.ID
 	var info InitialInteractionInfo
+	var result CycleTimestamps
 
-	var firstHumanMsg *Message
-	var currentAssigneeMsg *Message
+	if len(messages) == 0 {
+		t := time.Unix(conv.CreatedAt, 0).In(brTz)
+		return CycleTimestamps{HoraChamado: t, HoraInicioEfetivo: t}, info
+	}
 
-	for i := range messages {
-		msg := &messages[i]
-		if strings.TrimSpace(msg.Content) == "" || msg.MessageType != 1 || msg.Sender.Type != "user" {
-			continue
-		}
-
-		if firstHumanMsg == nil {
-			firstHumanMsg = msg
-		}
-
-		if assigneeID > 0 && msg.Sender.ID == assigneeID && currentAssigneeMsg == nil {
-			currentAssigneeMsg = msg
+	// 1. Localiza a PRIMEIRA mensagem do Atendente Final que encerrou a conversa
+	var firstAssigneeMsgIdx = -1
+	for i, msg := range messages {
+		if msg.MessageType == 1 && msg.Sender.Type == "user" && (assigneeID == 0 || msg.Sender.ID == assigneeID) {
+			firstAssigneeMsgIdx = i
+			break
 		}
 	}
 
-	if firstHumanMsg != nil && currentAssigneeMsg != nil && firstHumanMsg.Sender.ID != currentAssigneeMsg.Sender.ID {
-		firstTime := time.Unix(firstHumanMsg.CreatedAt, 0).In(brTz)
+	// Se o atendente final não tiver enviado mensagem, assume a criação da conversa
+	if firstAssigneeMsgIdx == -1 {
+		t := time.Unix(conv.CreatedAt, 0).In(brTz)
+		return CycleTimestamps{HoraChamado: t, HoraInicioEfetivo: t}, info
+	}
+
+	firstAssigneeMsg := &messages[firstAssigneeMsgIdx]
+	hEfetivo := time.Unix(firstAssigneeMsg.CreatedAt, 0).In(brTz)
+
+	// 2. Retrocede a partir da 1ª resposta do atendente final para pegar a mensagem do cliente
+	// QUE CAUSOU essa interação (ignorando mensagens de reabertura antigas)
+	var clientMsgBeforeAssignee *Message
+	for i := firstAssigneeMsgIdx - 1; i >= 0; i-- {
+		msg := &messages[i]
+
+		if msg.MessageType == 0 && strings.TrimSpace(msg.Content) != "" {
+			clientMsgBeforeAssignee = msg
+			break
+		}
+	}
+
+	var hChamado time.Time
+	if clientMsgBeforeAssignee != nil {
+		hChamado = time.Unix(clientMsgBeforeAssignee.CreatedAt, 0).In(brTz)
+	} else {
+		// Se o atendente abordou sem mensagem anterior imediata do cliente, chamado = início efetivo
+		hChamado = hEfetivo
+	}
+
+	// Trava de segurança: Início Efetivo NUNCA pode ser menor que a Hora do Chamado
+	if hEfetivo.Before(hChamado) {
+		hEfetivo = hChamado
+	}
+
+	// 3. Mapeia se a conversa passou por outro humano antes de chegar no atendente final
+	var firstHumanGlobal *Message
+	for _, msg := range messages {
+		if msg.MessageType == 1 && msg.Sender.Type == "user" {
+			firstHumanGlobal = &msg
+			break
+		}
+	}
+
+	if firstHumanGlobal != nil && firstHumanGlobal.Sender.ID != 0 && assigneeID != 0 && firstHumanGlobal.Sender.ID != assigneeID {
+		firstTime := time.Unix(firstHumanGlobal.CreatedAt, 0).In(brTz)
 		info.HasPreviousAgent = true
-		info.FirstAgentName = firstHumanMsg.Sender.Name
+		info.FirstAgentName = firstHumanGlobal.Sender.Name
 		info.FirstAgentTime = firstTime.Format("15:04")
 	}
 
-	if currentAssigneeMsg != nil {
-		return time.Unix(currentAssigneeMsg.CreatedAt, 0).In(brTz), info
-	}
+	result.HoraChamado = hChamado
+	result.HoraInicioEfetivo = hEfetivo
 
-	if firstHumanMsg != nil {
-		return time.Unix(firstHumanMsg.CreatedAt, 0).In(brTz), info
-	}
-
-	return time.Unix(conv.CreatedAt, 0).In(brTz), info
+	return result, info
 }
 
 func fetchClientCodeByCNPJ(client *http.Client, cfg Config, cnpj string) (string, bool) {
@@ -494,15 +557,20 @@ func main() {
 		}
 
 		codigoCliente, clienteEncontrado := fetchClientCodeByCNPJ(httpClient, cfg, cnpj)
-		if clienteEncontrado {
-			log.Printf("[CLIENTE] CNPJ %s associado ao Código de Cliente: %s", cnpj, codigoCliente)
-		} else {
-			log.Printf("[CLIENTE] CNPJ %s não cadastrado na base interna. Marcado como 'clienteSemCadastro'.", cnpj)
+		linkWhatsapp := fmt.Sprintf("%s/app/accounts/%d/team/%d/conversations/%d", cfg.ChatwootURL, cfg.ChatwootAccountID, cfg.ChatwootTeamID, conv.ID)
+
+		if !clienteEncontrado {
+			log.Printf("[REGISTRO MANUAL] CNPJ %s não cadastrado no sistema interno. Salvando em 'cnpj_nao_cadastrado.txt' e pulando cadastro...", cnpj)
+			if err := logUnregisteredCNPJ("cnpj_nao_cadastrado.txt", conv.ID, cnpj, linkWhatsapp); err != nil {
+				log.Printf("[ERRO ARQUIVO] Falha ao registrar CNPJ no arquivo de apoio: %v", err)
+			}
+			continue
 		}
 
+		log.Printf("[CLIENTE] CNPJ %s associado ao Código de Cliente: %s", cnpj, codigoCliente)
 		log.Printf("[SUCESSO] CNPJ %s localizado na conversa %d. Gerando resumo via LLM...", cnpj, conv.ID)
 
-		effectiveStartTime, interactionInfo := extractFirstAgentMessageTime(conv, messages)
+		timestamps, interactionInfo := calculateActiveCycleTimestamps(conv, messages)
 
 		llmOut, err := generateLLMDataWithRetry(httpClient, cfg, messages, motivos, redes, interactionInfo)
 		if err != nil {
@@ -510,7 +578,7 @@ func main() {
 			continue
 		}
 
-		ticketPayload := buildTicketPayload(conv, messages, cnpj, codigoCliente, llmOut, effectiveStartTime, cfg)
+		ticketPayload := buildTicketPayload(conv, messages, cnpj, codigoCliente, llmOut, timestamps, cfg)
 		logPayload(conv.ID, ticketPayload)
 
 		log.Printf("[POST] Enviando chamado ID %d para a API interna...", conv.ID)
@@ -604,8 +672,12 @@ func fetchChatwootConversations(client *http.Client, cfg Config, tInicio, tFim t
 		tInicio.Format("2006-01-02 15:04:05"), tFim.Format("2006-01-02 15:04:05"))
 
 	for pagina <= maxPaginas {
-		url := fmt.Sprintf("%s/api/v1/accounts/%d/conversations?team_id=%d&status=resolved&assignee_type=me&page=%d&sort_by=last_activity_at_desc",
-			cfg.ChatwootURL, cfg.ChatwootAccountID, cfg.ChatwootTeamID, pagina)
+		url := fmt.Sprintf("%s/api/v1/accounts/%d/conversations?status=resolved&assignee_type=me&page=%d&sort_by=last_activity_at_desc",
+			cfg.ChatwootURL, cfg.ChatwootAccountID, pagina)
+
+		if cfg.ChatwootTeamID > 0 {
+			url = fmt.Sprintf("%s&team_id=%d", url, cfg.ChatwootTeamID)
+		}
 
 		req, _ := http.NewRequest("GET", url, nil)
 		req.Header.Set("Authorization", "Bearer "+cfg.ChatwootToken)
@@ -837,9 +909,10 @@ func generateLLMData(client *http.Client, cfg Config, messages []Message, motivo
 		)
 	}
 
-	systemPrompt := fmt.Sprintf(`Você é um analista de suporte técnico.
-Analise a transcrição do atendimento e retorne ESTRITAMENTE um JSON com este schema:
+	systemPrompt := fmt.Sprintf(`Você é um analista de suporte técnico especialista em auditoria de atendimento.
+Analise a transcrição da conversa e retorne ESTRITAMENTE um JSON com este schema:
 {
+  "nomePessoaAtendida": "NomeDaPessoaFisicaOuNull",
   "descricao": "Resumo objetivo do problema e solução aplicada",
   "motivo": "Nome do primeiro motivo principal",
   "motivos": ["Motivo1", "Motivo2"],
@@ -849,13 +922,18 @@ Analise a transcrição do atendimento e retorne ESTRITAMENTE um JSON com este s
   "rede": "NomeDaRedeOuNull"
 }
 
-Regras Estritas de Seleção:
-1. MOTIVO REAL DO ATENDIMENTO: O campo "motivo" e "motivos" DEVEM identificar o problema/solicitação real do cliente. NÃO adicione o motivo "Inatividade" se o cliente apresentou uma dúvida ou problema técnico.
-2. ENCERRAMENTO POR INATIVIDADE: Se o atendimento foi encerrado por falta de retorno após inatividade, adicione no final do texto da "descricao" a frase exata: "Cliente inativo por mais de 30 minutos, conversa encerrada.".
-3. MOTIVO "INATIVIDADE" (EXCEÇÃO): Use o motivo "Inatividade" APENAS se o cliente não tiver apresentado NENHUMA dúvida ou solicitação durante todo o histórico do chat.
-4. MÚLTIPLOS MOTIVOS E ASSUNTOS: Se o cliente tratou de mais de um assunto técnico, inclua todos no array "motivos" e seus respectivos itens em "assuntos".
-5. REGRA DE OURO ("Pedido por Comportamento"): Se a conversa mencionar "Pedido por Comportamento" (oferta, uso, dúvida, agendamento, recusa ou repasse de contato do setor de compras), você DEVE OBRIGATORIAMENTE incluir o motivo "Pedido por Comportamento" no array "motivos" e associar o seu respectivo assunto em "assuntos".
-6. Cada assunto retornado DEVE pertencer à lista de assuntos permitidos para aquele motivo específico no catálogo. Se não houver assuntos na lista, retorne [].
+Regras Estritas de Análise:
+1. IDENTIFICAÇÃO DO NOME DA PESSOA ATENDIDA ("nomePessoaAtendida"):
+   - Analise se o cliente se apresentou (ex: "Meu nome é Joana", "Sou a Joana", "Aqui é o Carlos").
+   - Analise se o atendente saudou o cliente chamando-o pelo nome (ex: "Bom dia Joana", "Olá Carlos, como posso ajudar?").
+   - Analise se o cliente enviou um cartão de contato (vCard ou indicação de contato) especificando a pessoa (ex: "Joana Supervisora").
+   - REGRA DE EXCLUSÃO: NUNCA retorne saudações como "Bom dia", "Boa tarde", "Boa noite", "Oi", "Atendimento" ou nomes de empresas/farmácias como o nome da pessoa. Se não houver nome de pessoa física explicito na conversa, retorne obrigatoriamente null.
+
+2. MOTIVO REAL DO ATENDIMENTO: O campo "motivo" e "motivos" DEVEM identificar o problema/solicitação real do cliente. NÃO adicione o motivo "Inatividade" se o cliente apresentou uma dúvida ou problema técnico.
+3. ENCERRAMENTO POR INATIVIDADE: Se o atendimento foi encerrado por falta de retorno após inatividade, adicione no final do texto da "descricao" a frase exata: "Cliente inativo por mais de 30 minutos, conversa encerrada.".
+4. MOTIVO "INATIVIDADE" (EXCEÇÃO): Use o motivo "Inatividade" APENAS se o cliente não tiver apresentado NENHUMA dúvida ou solicitação durante todo o histórico do chat.
+5. MÚLTIPLOS MOTIVOS E ASSUNTOS: Se o cliente tratou de mais de um assunto técnico, inclua todos no array "motivos" e seus respectivos itens em "assuntos".
+6. REGRA DE OURO ("Pedido por Comportamento"): Se a conversa mencionar "Pedido por Comportamento" (oferta, uso, dúvida, agendamento, recusa ou repasse de contato do setor de compras), você DEVE OBRIGATORIAMENTE incluir o motivo "Pedido por Comportamento" no array "motivos" e associar o seu respectivo assunto em "assuntos".
 7. "rede": Verifique se o nome do cliente ou o diálogo menciona alguma destas redes: [%s]. Se identificar, retorne o nome exato. Caso contrário, retorne null.
 %s
 
@@ -904,14 +982,15 @@ CATÁLOGO OFICIAL DE MOTIVOS E ASSUNTOS:
 	return &output, nil
 }
 
-func buildTicketPayload(conv Conversation, messages []Message, cnpj string, codigoCliente string, llmOut *LLMOutput, effectiveStartTime time.Time, cfg Config) InternalTicketPayload {
-	createdTime := time.Unix(conv.CreatedAt, 0).In(brTz)
+func buildTicketPayload(conv Conversation, messages []Message, cnpj string, codigoCliente string, llmOut *LLMOutput, timestamps CycleTimestamps, cfg Config) InternalTicketPayload {
+	createdTime := timestamps.HoraChamado
+	effectiveStartTime := timestamps.HoraInicioEfetivo
 	updatedTime := time.Unix(int64(conv.UpdatedAt), 0).In(brTz)
 
 	link := fmt.Sprintf("%s/app/accounts/%d/team/%d/conversations/%d",
 		cfg.ChatwootURL, cfg.ChatwootAccountID, cfg.ChatwootTeamID, conv.ID)
 
-	nomeAtendido := resolveCustomerName(conv, messages)
+	nomeAtendido := resolveCustomerNameFinal(llmOut.NomePessoaAtendida, conv)
 
 	var assuntosPayload interface{}
 	if llmOut.Assuntos != nil && len(llmOut.Assuntos) > 0 {
@@ -928,11 +1007,12 @@ func buildTicketPayload(conv Conversation, messages []Message, cnpj string, codi
 	}
 
 	clienteSemCadastro := (codigoCliente == "")
+	formattedCNPJ := formatCNPJ(cnpj)
 
 	return InternalTicketPayload{
 		ClienteSemCadastro: clienteSemCadastro,
 		CodigoCliente:      codigoCliente,
-		Cnpj:               &cnpj,
+		Cnpj:               &formattedCNPJ,
 		NomePessoaAtendida: nomeAtendido,
 		DataAtendimento:    createdTime.Format("2006-01-02"),
 		DataChamado:        createdTime.Format("2006-01-02"),
