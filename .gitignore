@@ -7,7 +7,7 @@ Executables and Binaries
 *.dylib
 *.test
 *.out
-autochamados
+/autochamados
 
 Config and Sensitive Files (Contains Tokens/Passwords)
 
@@ -50,3 +50,17 @@ Go Build Output Directories
 
 /vendor/
 /bin/
+
+Runtime Artifacts (contain PII: CNPJ, names, descriptions)
+
+dry_run_atendimentos_*.json
+context_output.txt
+go_context_output.txt
+*.log
+
+Runtime State and Locks
+
+data/state/
+data/locks/
+data/pendencias_cadastro/
+logs/
