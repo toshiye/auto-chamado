@@ -82,6 +82,9 @@ type Runner struct {
 	// dryRunActive sinaliza que o ciclo corrente é dry-run: caches persistentes não
 	// devem ser gravados no BadgerDB nesse modo.
 	dryRunActive bool
+	// dryRunSkipLLM sinaliza o modo opcional --dry-run-sem-llm: em dry-run nenhuma
+	// chamada à LLM é feita (0 tokens). Só tem efeito quando dryRunActive é verdadeiro.
+	dryRunSkipLLM bool
 	// cnpjCache é o cache em memória por contact_id (camada rápida antes do BadgerDB).
 	cnpjCacheMu sync.RWMutex
 	cnpjCache   map[int]string
@@ -93,28 +96,51 @@ type Runner struct {
 // conversa já possui chamado vinculado no Kanban (lido do BadgerDB em modo somente
 // leitura); em POST_NOVO permanece nil e é omitido do JSON.
 type dryRunEntry struct {
-	ChatwootID           int               `json:"chatwootId"`
-	ERPTicketID          *int              `json:"erpTicketId,omitempty"`
-	ChatwootStatus       string            `json:"chatwootStatus"`
-	AtendenteResponsavel string            `json:"atendenteResponsavel,omitempty"`
-	DepartamentoFinal    string            `json:"departamentoFinal,omitempty"`
-	ClienteExiste        bool              `json:"clienteExisteNoERP"`
-	TransferSummary      string            `json:"transferSummary,omitempty"`
-	Decisao              string            `json:"decisao,omitempty"`
-	PayloadERP           erp.TicketPayload `json:"payloadERP"`
+	ChatwootID           int    `json:"chatwootId"`
+	ERPTicketID          *int   `json:"erpTicketId,omitempty"`
+	ChatwootStatus       string `json:"chatwootStatus"`
+	AtendenteResponsavel string `json:"atendenteResponsavel,omitempty"`
+	DepartamentoFinal    string `json:"departamentoFinal,omitempty"`
+	ClienteExiste        bool   `json:"clienteExisteNoERP"`
+	TransferSummary      string `json:"transferSummary,omitempty"`
+	Decisao              string `json:"decisao,omitempty"`
+	// SemClassificacaoLLM marca a entrada gerada com --dry-run-sem-llm: a conversa cairia
+	// no estágio 3, mas a LLM não foi chamada (0 tokens) e o payload não foi classificado.
+	SemClassificacaoLLM bool              `json:"semClassificacaoLLM,omitempty"`
+	PayloadERP          erp.TicketPayload `json:"payloadERP"`
 }
 
 type dryRunReport struct {
-	GeneratedAt                string        `json:"generatedAt"`
-	WindowStart                string        `json:"windowStart"`
-	WindowEnd                  string        `json:"windowEnd"`
-	TotalCapturado             int           `json:"totalCapturado"`
-	TotalIgnoradoFalsoPositivo int           `json:"totalIgnoradoFalsoPositivo"`
-	TotalComCNPJ               int           `json:"totalComCNPJ"`
-	TotalSemCNPJ               int           `json:"totalSemCNPJ"`
-	TotalProntos               int           `json:"totalProntosParaEnvio"`
-	TotalPendenciaCadastro     int           `json:"totalPendenciaCadastro"`
-	Atendimentos               []dryRunEntry `json:"atendimentos"`
+	GeneratedAt                string `json:"generatedAt"`
+	WindowStart                string `json:"windowStart"`
+	WindowEnd                  string `json:"windowEnd"`
+	TotalCapturado             int    `json:"totalCapturado"`
+	TotalIgnoradoFalsoPositivo int    `json:"totalIgnoradoFalsoPositivo"`
+	TotalComCNPJ               int    `json:"totalComCNPJ"`
+	TotalSemCNPJ               int    `json:"totalSemCNPJ"`
+	// TotalProntos é o que o ciclo enviaria ao ERP (criados + atualizados). É derivado dos
+	// contadores do funil, não de len(atendimentos), para que o total e as métricas do
+	// funil nunca divirjam; o resumo completo fica em TotalEstagios/TotalCenarios.
+	TotalProntos           int `json:"totalProntosParaEnvio"`
+	TotalPendenciaCadastro int `json:"totalPendenciaCadastro"`
+	// TotalSemClassificacaoLLM conta as entradas geradas com --dry-run-sem-llm.
+	TotalSemClassificacaoLLM int `json:"totalSemClassificacaoLLM"`
+	// Contadores do funil determinístico (espelham os logs [FUNIL]/[CENÁRIOS]).
+	TotalIgnoradoHash     int `json:"totalIgnoradoHash"`
+	TotalIgnoradoBackoff  int `json:"totalIgnoradoBackoff"`
+	TotalFalhasLLM        int `json:"totalFalhasLLM"`
+	TotalFalhasERP        int `json:"totalFalhasERP"`
+	TotalFalhasMensagens  int `json:"totalFalhasMensagens"`
+	Estagio1Skip          int `json:"estagio1Skip"`
+	Estagio2Reuso         int `json:"estagio2Reuso"`
+	Estagio3LLM           int `json:"estagio3LLM"`
+	CenarioPostNovo       int `json:"cenarioPostNovo"`
+	CenarioPatchTimeline  int `json:"cenarioPatchSomenteTimeline"`
+	CenarioPatchAndamento int `json:"cenarioPatchEmAndamento"`
+	CenarioPatchDono      int `json:"cenarioPatchCorrecaoDono"`
+	// DryRunSkipLLM registra se o relatório foi gerado no modo sem LLM.
+	DryRunSkipLLM bool          `json:"dryRunSemLLM"`
+	Atendimentos  []dryRunEntry `json:"atendimentos"`
 }
 
 type fetchedConversation struct {
@@ -142,6 +168,9 @@ type ticketCandidate struct {
 	// deferredPending indica que o atendimento não foi enviado ao ERP por ausência de
 	// cliente cadastrado e foi roteado para o artefato de pendências de cadastro.
 	deferredPending bool
+	// semClassificacaoLLM marca (modo --dry-run-sem-llm) que a conversa cairia no
+	// estágio 3 mas a LLM não foi chamada.
+	semClassificacaoLLM bool
 }
 
 type ticketFields struct {
@@ -179,6 +208,9 @@ type cycleStats struct {
 	scenarioPatchTimeline  int
 	scenarioPatchAndamento int
 	scenarioPatchDono      int
+	// dryRunSemLLM conta as conversas do estágio 3 registradas no relatório de dry-run
+	// sem chamar a LLM (modo opcional --dry-run-sem-llm).
+	dryRunSemLLM int
 }
 
 // funnelStage identifica em qual dos 3 estágios do funil determinístico a conversa caiu.
@@ -256,6 +288,10 @@ const (
 	// scenarioPendenteCadastro marca (log/relatório de dry-run) a conversa cujo POST foi
 	// adiado por ausência de cliente cadastrado no ERP; não existe verbo ERP associado.
 	scenarioPendenteCadastro decisionScenario = "PENDENTE_CADASTRO"
+	// scenarioDryRunSemLLM marca (apenas no relatório de dry-run com --dry-run-sem-llm) a
+	// conversa que seria classificada pela LLM no estágio 3, mas não foi para não gastar
+	// tokens. Também não existe verbo ERP associado.
+	scenarioDryRunSemLLM decisionScenario = "DRY_RUN_SEM_LLM"
 )
 
 // Marcadores dos blocos gerados por este fluxo na descrição do atendimento. Eles são
@@ -758,12 +794,28 @@ func dryRunERPTicketID(existing *storage.TicketRecord) *int {
 	return &id
 }
 
+// candidateReopened informa se a conversa tem reabertura evidenciada após a resolução
+// (evento de sistema de reabertura registrado no ResolutionInfo).
+func candidateReopened(c *ticketCandidate) bool {
+	if c == nil {
+		return false
+	}
+	return c.analysis.Resolution.EndsReopened
+}
+
 // decisionFor classifica o cenário do funil para a conversa.
 func (r *Runner) decisionFor(c *ticketCandidate, hashUnchanged bool) decisionScenario {
 	if c == nil || c.existing == nil || c.existing.ERPTicketID <= 0 {
 		return scenarioPostNovo
 	}
 	if !hashUnchanged {
+		// Auditoria de estado terminal: se o chamado já está encerrado no ERP (RESOLVIDO) e
+		// o status desejado permanece terminal, a mudança de hash é correção de
+		// transcrição/descrição sobre um chamado terminal — não retomada de atendimento —
+		// então a atualização é roteada como timeline-only, sem transição de status.
+		if erp.IsTerminalStatus(c.existing.Status) && erp.IsTerminalStatus(c.status) && !candidateReopened(c) {
+			return scenarioPatchSomenteTimeline
+		}
 		return scenarioPatchEmAndamento
 	}
 	desiredID := 0
@@ -822,7 +874,8 @@ func shouldBackoff(rec *storage.TicketRecord, now time.Time) bool {
 // próximo ciclo respeite o backoff. Com cacheFields=true a classificação da LLM é mantida,
 // permitindo reprocessar o ERP no ciclo seguinte com 0 tokens.
 func (r *Runner) recordFailure(c *ticketCandidate, fields ticketFields, cacheFields bool, cause error) {
-	if r.store == nil || c == nil {
+	// Dry-run é somente leitura: nenhuma falha simulada é gravada no BadgerDB.
+	if r.store == nil || c == nil || r.dryRunActive {
 		return
 	}
 
@@ -924,6 +977,11 @@ func (r *Runner) ExecuteCycle(opts config.CLIOptions) error {
 
 	dryRun := opts.DryRun || r.cfg.DryRun
 	r.corrigirDono = opts.CorrigirDono
+	// dryRunActive é definido antes de qualquer etapa para que nenhum cache/registro
+	// persistente do BadgerDB seja gravado durante o ciclo simulado.
+	r.dryRunActive = dryRun
+	// Modo opcional --dry-run-sem-llm (CLI ou config): só vale em dry-run.
+	r.dryRunSkipLLM = dryRunSkipLLMEnabled(dryRun, opts, r.cfg)
 
 	r.dryRunMu.Lock()
 	r.dryRunItems = nil
@@ -957,7 +1015,7 @@ func (r *Runner) ExecuteCycle(opts config.CLIOptions) error {
 	}
 
 	log.Println("==================================================")
-	log.Printf("[CICLO INICIADO] Modo: %s | Dry-Run (Arquivo JSON): %v", window.Source, dryRun)
+	log.Printf("[CICLO INICIADO] Modo: %s | Dry-Run (Arquivo JSON): %v | Dry-Run sem LLM: %v", window.Source, dryRun, r.dryRunSkipLLM)
 	log.Printf("Janela: %s até %s",
 		window.Start.Format("2006-01-02 15:04:05"),
 		window.End.Format("2006-01-02 15:04:05"))
@@ -1050,7 +1108,6 @@ func (r *Runner) ExecuteCycle(opts config.CLIOptions) error {
 
 	// 4. Higienização do ERP (em dryRun=true apenas lê/contabiliza sem excluir nem alterar BadgerDB)
 	r.orgMap = orgMap
-	r.dryRunActive = dryRun
 	log.Println("4. Sincronizando chamados existentes no ERP...")
 	syncResult, err := r.erpClient.SyncAndCleanRange(r.store, window.Start, window.End, dryRun)
 	if err != nil {
@@ -1077,8 +1134,9 @@ func (r *Runner) ExecuteCycle(opts config.CLIOptions) error {
 			log.Printf("[ERRO DRY-RUN] Falha ao gravar arquivo JSON: %v", writeErr)
 			return writeErr
 		}
-		log.Printf("✔ [DRY-RUN CONCLUÍDO] %d atendimentos salvos em %s (nenhum POST enviado ao Kanban).",
-			stats.created, filename)
+		log.Printf("✔ [DRY-RUN CONCLUÍDO] %d atendimento(s) salvo(s) em %s (prontos: %d = criados %d + atualizados %d | pendências de cadastro: %d | sem classificação LLM: %d | nenhum POST enviado ao Kanban).",
+			dryRunExpectedItems(stats), filename, stats.created+stats.updated, stats.created, stats.updated,
+			stats.skippedUnregisteredClient, stats.dryRunSemLLM)
 	} else {
 		endTime := time.Now().In(config.BrLocation)
 		currentState.LastStatus = cycleSuccess
@@ -1111,11 +1169,69 @@ func (r *Runner) ExecuteCycle(opts config.CLIOptions) error {
 		stats.llmFailed, stats.erpFailed, stats.messagesFailed)
 	log.Printf("[FUNIL 3 ESTÁGIOS] E1 (mesmo hash + mesmo status, 0 tokens / 0 escritas): %d | E2 (mesmo hash + status novo, 0 tokens + PATCH/PUT): %d | E3 (hash novo/alterado, LLM + ERP + BadgerDB): %d",
 		stats.stage1Skip, stats.stage2Refresh, stats.stage3LLM)
+	if r.dryRunSkipLLM {
+		log.Printf("[FUNIL DRY-RUN SEM LLM] %d conversa(s) do estágio 3 registradas no relatório sem chamar a LLM (0 tokens).", stats.dryRunSemLLM)
+	}
 	log.Printf("[CENÁRIOS] POST_NOVO: %d | PATCH_SOMENTE_TIMELINE: %d | PATCH_EM_ANDAMENTO: %d | PATCH_CORRECAO_DONO: %d",
 		stats.scenarioPostNovo, stats.scenarioPatchTimeline, stats.scenarioPatchAndamento, stats.scenarioPatchDono)
 	log.Printf("[CICLO CONCLUÍDO] Duração total: %v\n", time.Since(startTime).Round(time.Millisecond))
 
 	return nil
+}
+
+// dryRunExpectedItems é a quantidade de entradas esperada no relatório de dry-run a partir
+// dos contadores do funil: cada atendimento apto (criado/atualizado), cada pendência de
+// cadastro e cada conversa sem classificação LLM gera exatamente uma entrada.
+// Usado para conferir a consistência entre o arquivo gerado e as métricas do funil.
+func dryRunExpectedItems(stats cycleStats) int {
+	return stats.created + stats.updated + stats.skippedUnregisteredClient + stats.dryRunSemLLM
+}
+
+// buildDryRunReport monta o relatório de dry-run a partir dos contadores do funil e das
+// entradas coletadas. TotalProntos é sempre created+updated (nunca len(itens)), de modo que
+// total e métricas do funil não podem divergir.
+func (r *Runner) buildDryRunReport(window config.ExecutionWindow, stats cycleStats, items []dryRunEntry) dryRunReport {
+	if items == nil {
+		items = []dryRunEntry{}
+	}
+	return dryRunReport{
+		GeneratedAt:                time.Now().In(config.BrLocation).Format(time.RFC3339),
+		WindowStart:                window.Start.Format("2006-01-02 15:04:05"),
+		WindowEnd:                  window.End.Format("2006-01-02 15:04:05"),
+		TotalCapturado:             stats.captured,
+		TotalIgnoradoFalsoPositivo: stats.skippedFalsePositive,
+		TotalComCNPJ:               stats.withCNPJ,
+		TotalSemCNPJ:               stats.withoutCNPJ,
+		TotalProntos:               stats.created + stats.updated,
+		TotalPendenciaCadastro:     stats.skippedUnregisteredClient,
+		TotalSemClassificacaoLLM:   stats.dryRunSemLLM,
+		TotalIgnoradoHash:          stats.skipped,
+		TotalIgnoradoBackoff:       stats.skippedBackoff,
+		TotalFalhasLLM:             stats.llmFailed,
+		TotalFalhasERP:             stats.erpFailed,
+		TotalFalhasMensagens:       stats.messagesFailed,
+		Estagio1Skip:               stats.stage1Skip,
+		Estagio2Reuso:              stats.stage2Refresh,
+		Estagio3LLM:                stats.stage3LLM,
+		CenarioPostNovo:            stats.scenarioPostNovo,
+		CenarioPatchTimeline:       stats.scenarioPatchTimeline,
+		CenarioPatchAndamento:      stats.scenarioPatchAndamento,
+		CenarioPatchDono:           stats.scenarioPatchDono,
+		DryRunSkipLLM:              r.dryRunSkipLLM,
+		Atendimentos:               items,
+	}
+}
+
+// dryRunSkipLLMEnabled resolve o modo opcional de dry-run sem LLM: só tem efeito em
+// dry-run e aceita tanto a flag CLI (--dry-run-sem-llm) quanto dry_run_skip_llm no config.
+func dryRunSkipLLMEnabled(dryRun bool, opts config.CLIOptions, cfg *config.Config) bool {
+	if !dryRun {
+		return false
+	}
+	if opts.DryRunSkipLLM {
+		return true
+	}
+	return cfg != nil && cfg.DryRunSkipLLM
 }
 
 func (r *Runner) writeDryRunFile(window config.ExecutionWindow, stats cycleStats) (string, error) {
@@ -1124,18 +1240,18 @@ func (r *Runner) writeDryRunFile(window config.ExecutionWindow, stats cycleStats
 	copy(items, r.dryRunItems)
 	r.dryRunMu.Unlock()
 
-	report := dryRunReport{
-		GeneratedAt:                time.Now().In(config.BrLocation).Format(time.RFC3339),
-		WindowStart:                window.Start.Format("2006-01-02 15:04:05"),
-		WindowEnd:                  window.End.Format("2006-01-02 15:04:05"),
-		TotalCapturado:             stats.captured,
-		TotalIgnoradoFalsoPositivo: stats.skippedFalsePositive,
-		TotalComCNPJ:               stats.withCNPJ,
-		TotalSemCNPJ:               stats.withoutCNPJ,
-		TotalProntos:               len(items),
-		TotalPendenciaCadastro:     stats.skippedUnregisteredClient,
-		Atendimentos:               items,
+	// Consistência funil x relatório: TotalProntos vem dos contadores (nunca de
+	// len(items)) e a diferença entre os dois é reportada como aviso, sem abortar.
+	ready := stats.created + stats.updated
+	if expected := dryRunExpectedItems(stats); expected != len(items) {
+		log.Printf("[AVISO DRY-RUN] Inconsistência de métricas: %d entrada(s) no arquivo, %d esperada(s) pelos contadores (criados=%d, atualizados=%d, pendências=%d, sem LLM=%d).",
+			len(items), expected, stats.created, stats.updated, stats.skippedUnregisteredClient, stats.dryRunSemLLM)
+	} else {
+		log.Printf("[DRY-RUN FUNIL] %d entrada(s) no arquivo = %d pronto(s) (criados %d + atualizados %d) + %d pendência(s) de cadastro + %d sem classificação LLM.",
+			len(items), ready, stats.created, stats.updated, stats.skippedUnregisteredClient, stats.dryRunSemLLM)
 	}
+
+	report := r.buildDryRunReport(window, stats, items)
 
 	raw, err := json.MarshalIndent(report, "", "  ")
 	if err != nil {
@@ -1356,7 +1472,16 @@ func (r *Runner) runFunnel(conversas []chatwoot.Conversation, orgMap *chatwoot.O
 			}
 			bumpScenario(&stats, candidate.decision)
 			if dryRun {
-				_ = r.persistTicket(candidate, fieldsFromRecord(existing), true)
+				if err := r.persistTicket(candidate, fieldsFromRecord(existing), true); err != nil {
+					stats.erpFailed++
+					log.Printf("[ERRO ERP] Falha ao simular correção de dono da conversa %d: %v", conv.ID, err)
+					continue
+				}
+				if candidate.deferredPending {
+					stats.skippedUnregisteredClient++
+					continue
+				}
+				stats.updated++
 				continue
 			}
 			if err := r.persistTicket(candidate, fieldsFromRecord(existing), false); err != nil {
@@ -1370,52 +1495,75 @@ func (r *Runner) runFunnel(conversas []chatwoot.Conversation, orgMap *chatwoot.O
 			continue
 		}
 
-		if !dryRun {
-			stage := decideFunnelStage(existing, sanitized.ContentHash, status)
-			// Tentativa anterior falhou no ERP: força o reprocessamento com os campos já
-			// classificados (0 tokens) em vez de tratar como skip definitivo.
-			if stage == stageSkip && existing != nil && existing.Attempts > 0 {
-				stage = stageRefresh
-			}
-			// Pendência de cadastro (cliente ainda inexistente no ERP): reavalia a cada
-			// ciclo com os campos já classificados (0 tokens) até o cliente ser cadastrado.
-			if stage == stageSkip && isPendingRegistration(existing) {
-				stage = stageRefresh
-			}
-			switch stage {
-			case stageSkip:
-				// Estágio 1: mesmo ContentHash (SHA-256) e mesmo status -> 0 tokens e 0 escritas.
-				stats.skipped++
-				stats.stage1Skip++
-				continue
+		// O funil determinístico (E1/E2) vale também em dry-run: sem isso o relatório não
+		// mostrava quantas conversas seriam ignoradas por hash nem quais seriam
+		// reaproveitadas, e os contadores do funil divergiam do arquivo gerado.
+		stage := decideFunnelStage(existing, sanitized.ContentHash, status)
+		// Tentativa anterior falhou no ERP: força o reprocessamento com os campos já
+		// classificados (0 tokens) em vez de tratar como skip definitivo.
+		if stage == stageSkip && existing != nil && existing.Attempts > 0 {
+			stage = stageRefresh
+		}
+		// Pendência de cadastro (cliente ainda inexistente no ERP): reavalia a cada
+		// ciclo com os campos já classificados (0 tokens) até o cliente ser cadastrado.
+		if stage == stageSkip && isPendingRegistration(existing) {
+			stage = stageRefresh
+		}
+		switch stage {
+		case stageSkip:
+			// Estágio 1: mesmo ContentHash (SHA-256) e mesmo status -> 0 tokens e 0 escritas.
+			stats.skipped++
+			stats.stage1Skip++
+			continue
 
-			case stageRefresh:
-				// Estágio 2: mesmo ContentHash -> reaproveita a classificação da LLM,
-				// atualiza SLA/status e envia PATCH/PUT ao ERP (0 tokens de LLM).
-				candidate.decision = r.decisionFor(candidate, true)
-				bumpScenario(&stats, candidate.decision)
-				if err := r.persistTicket(candidate, fieldsFromRecord(existing), false); err != nil {
-					stats.erpFailed++
-					log.Printf("[ERRO ERP] Falha ao atualizar a conversa %d (status %s): %v", conv.ID, status, err)
+		case stageRefresh:
+			// Estágio 2: mesmo ContentHash -> reaproveita a classificação da LLM,
+			// atualiza SLA/status e envia PATCH/PUT ao ERP (0 tokens de LLM).
+			candidate.decision = r.decisionFor(candidate, true)
+			bumpScenario(&stats, candidate.decision)
+			if err := r.persistTicket(candidate, fieldsFromRecord(existing), dryRun); err != nil {
+				stats.erpFailed++
+				log.Printf("[ERRO ERP] Falha ao atualizar a conversa %d (status %s): %v", conv.ID, status, err)
+				if !dryRun {
 					r.recordFailure(candidate, fieldsFromRecord(existing), true, err)
-					continue
 				}
-				if candidate.deferredPending {
-					// Cliente ainda não cadastrado no ERP: nada foi enviado; a pendência
-					// continua registrada no artefato e será reavaliada no próximo ciclo.
-					stats.skippedUnregisteredClient++
-					continue
-				}
-				stats.stage2Refresh++
-				if hasERPTicket {
-					stats.updated++
-				} else {
-					stats.created++
-				}
-				log.Printf("[FUNIL E2] Conversa %d: hash inalterado, classificação reaproveitada (0 tokens) | status ERP: %s | tempo efetivo: %s.",
-					conv.ID, status, effectiveStart(analysis).Format("2006-01-02 15:04:05"))
 				continue
 			}
+			if candidate.deferredPending {
+				// Cliente ainda não cadastrado no ERP: nada foi enviado; a pendência
+				// continua registrada no artefato e será reavaliada no próximo ciclo.
+				stats.skippedUnregisteredClient++
+				continue
+			}
+			stats.stage2Refresh++
+			if hasERPTicket {
+				stats.updated++
+			} else {
+				stats.created++
+			}
+			log.Printf("[FUNIL E2] Conversa %d: hash inalterado, classificação reaproveitada (0 tokens) | status ERP: %s | tempo efetivo: %s.",
+				conv.ID, status, effectiveStart(analysis).Format("2006-01-02 15:04:05"))
+			continue
+		}
+
+		// Modo opcional --dry-run-sem-llm: nenhuma chamada à LLM é feita. A conversa é
+		// registrada no relatório com a decisão DRY_RUN_SEM_LLM, reaproveitando o payload
+		// já persistido quando existe (mesmo comportamento de diff do E2, mas sem ERP).
+		if dryRun && r.dryRunSkipLLM {
+			stats.stage3LLM++
+			candidate.decision = scenarioDryRunSemLLM
+			candidate.semClassificacaoLLM = true
+			if err := r.persistTicket(candidate, fieldsFromRecord(existing), true); err != nil {
+				stats.erpFailed++
+				log.Printf("[ERRO DRY-RUN SEM LLM] Falha ao registrar a conversa %d: %v", conv.ID, err)
+				continue
+			}
+			if candidate.deferredPending {
+				stats.skippedUnregisteredClient++
+				continue
+			}
+			stats.dryRunSemLLM++
+			continue
 		}
 
 		// Estágio 3: conversa nova ou com conteúdo alterado -> dispatch para o pool da LLM.
@@ -1433,17 +1581,21 @@ func (r *Runner) runFunnel(conversas []chatwoot.Conversation, orgMap *chatwoot.O
 	// Breakdown da etapa 5: separa a leitura de mensagens por conversa e o fallback de
 	// CNPJ no histórico do contato do restante do funil determinístico (SLA, hash,
 	// filtro de falso-positivo, BadgerDB e E2/ERP).
+	//
+	// O "restante" é calculado subtraindo do total apenas os tempos de PAREDE
+	// (wall-clock) de cada fase. A soma das chamadas HTTP de cada fase é concorrente e
+	// pode exceder o wall-clock do lote inteiro; por isso é impressa à parte, como custo
+	// acumulado das chamadas, e nunca entra na conta do restante nem no total.
 	preLLMDuration := time.Since(preLLMStarted)
 	historyStats := historyCache.Snapshot()
-	deterministicRest := preLLMDuration - msgStats.Duration - historyStats.Timing.Total
-	if deterministicRest < 0 {
-		deterministicRest = 0
-	}
-	log.Printf("[ETAPA 5 PRÉ-LLM BREAKDOWN] leitura de mensagens por conversa: %s (%d conversas, %d mensagens, %d falhas; soma das chamadas: %s; mais lenta: %s) | histórico de contato (fallback de CNPJ): %s (%d contatos, %d chamadas ao Chatwoot, %d hits de cache; mais lento: %s) | restante do funil determinístico (SLA, CNPJ, hash, filtro, Badger e E2): %s | total pré-LLM: %s",
+	deterministicRest := preLLMRest(preLLMDuration, msgStats.Duration, historyStats.Duration)
+	log.Printf("[ETAPA 5 PRÉ-LLM BREAKDOWN] total pré-LLM (wall-clock): %s | leitura de mensagens por conversa: wall-clock %s (%d conversas, %d mensagens, %d falhas) | chamadas de mensagens (soma concorrente, mais lenta: %s): %s | histórico de contato (fallback de CNPJ): wall-clock %s (%d contatos, %d chamadas ao Chatwoot, %d hits de cache) | chamadas de histórico (soma concorrente, mais lento: %s): %s | restante sequencial do funil determinístico (SLA, CNPJ, hash, filtro, Badger e E2): %s | observação: as somas de chamadas concorrentes são custo acumulado e não somam para o total",
+		formatDuration(preLLMDuration),
 		formatDuration(msgStats.Duration), msgStats.Conversations, msgStats.Messages, msgStats.Failed,
-		formatDuration(msgStats.Calls.Total), msgStats.Calls.formatSlowest(),
-		formatDuration(historyStats.Timing.Total), historyStats.Contacts, historyStats.Calls, historyStats.Hits, historyStats.Timing.formatSlowest(),
-		formatDuration(deterministicRest), formatDuration(preLLMDuration))
+		msgStats.Calls.formatSlowest(), formatDuration(msgStats.Calls.Total),
+		formatDuration(historyStats.Duration), historyStats.Contacts, historyStats.Calls, historyStats.Hits,
+		historyStats.Timing.formatSlowest(), formatDuration(historyStats.Timing.Total),
+		formatDuration(deterministicRest))
 
 	if len(jobs) == 0 {
 		return stats
@@ -1468,6 +1620,9 @@ func (r *Runner) runFunnel(conversas []chatwoot.Conversation, orgMap *chatwoot.O
 			} else {
 				log.Printf("[AVISO LLM] Conversa %d falhou na LLM: %v", out.ChatwootID, out.Err)
 			}
+			// Dead-letter compacto (não-bloqueante) antes do cache negativo: preserva a
+			// falha para reprocessamento manual sem depender do BadgerDB.
+			r.writeLLMDeadLetter(candidate, out.Err, out.Attempts, out.Duration)
 			// Sem classificação não há campos para cachear; o backoff evita repetir a LLM.
 			r.recordFailure(candidate, ticketFields{}, false, out.Err)
 			continue
@@ -1551,6 +1706,7 @@ func (r *Runner) persistTicket(c *ticketCandidate, fields ticketFields, dryRun b
 			ClienteExiste:        !semCadastro && codigoCliente != "",
 			TransferSummary:      c.analysis.TransferSummary,
 			Decisao:              string(c.decision),
+			SemClassificacaoLLM:  c.semClassificacaoLLM,
 			PayloadERP:           payload,
 		})
 		r.dryRunMu.Unlock()

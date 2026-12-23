@@ -1,0 +1,95 @@
+# AutoChamados — Cline Rules (Calibrated for Act Mode: deepseek)
+
+## 1. Execution & Context Discipline
+- **Work directly in Act Mode**: Do NOT ask the user to switch to Plan Mode; execute directly from the contracts and bug fixes below.
+- **One module per turn**: Implement or update ONE target file per user request so output never truncates and compilation stays clean.
+- **Read exact contracts before writing**: Before editing a file, read ONLY the target Go file and the specific file defining the structs/interfaces it calls.
+- **NEVER read or list**: `./data/`, `badger`, `*.log`, `*.exe`, `config.json`, `processed.json`, or `context_output.txt`.
+- **Verify via `go build ./...` only**: After writing each file, run `go build ./...` to verify types and imports. NEVER run `go run ./cmd/autochamados` against live APIs unless explicitly requested.
+- **No fluff**: Keep chat responses concise and objective, confirming what changed and compilation status.
+
+## 2. Actual Codebase Contracts (Go 1.26.1)
+Module: `autochamados` (`github.com/dgraph-io/badger/v4`, `github.com/robfig/cron/v3`).
+
+Key packages and files in the repository:
+- `internal/config/config.go`: `Config` (flat JSON tags), `BrLocation` (`America/Sao_Paulo`), `CLIOptions`, `ExecutionWindow`, `ResolveWindow()`. Keep `config.example.json` synchronized with `Config`'s actual fields/tags.
+- `internal/storage/badger.go`: `Store` (`GetSyncState`, `SaveSyncState`, `GetTicket`, `SaveTicket`, `ListTicketsByPeriod`, `RunGC`) and `TicketRecord` (`ChatwootID`, `ERPTicketID`, `CNPJ`, `CodigoCliente`, `Status`, `ChatwootUpdatedAt`, `ContentHash`, `NomePessoaAtendida`, `Descricao`, `Motivo`, `Motivos`, `Assuntos`, `Rede`, `SLATimeline`, `SyncedAt`).
+- `internal/auth/manager.go`: `auth.Manager` managing Chatwoot session/token and ERP session/cookiejar with automatic re-auth on 401/403.
+- `internal/chatwoot/client.go`: Global conversation ingestion (`status=all`), messages, historical contact/conversation lookup, teams/agents, and organization map.
+- `internal/sla/engine.go`: Multi-department timeline and SLA engine (`AnalyzeConversation`, `AnalysisResult`).
+- `internal/llm/sanitizer.go` & `internal/llm/worker.go`: CNPJ extraction/validation (including historical fallback), transcript compression/hashing, catalog sanitization, and bounded worker pool.
+- `internal/erp/client.go`: ERP integration (`SyncAndCleanRange`, `FetchMotivos`, `FetchRedes`, `EnsureClientByCNPJ`, `UpsertTicket` with diff-based `PUT` updates).
+- `internal/api/server.go`: Internal HTTP server exposing SLA metrics, ticket timeline, worker status, and manual run trigger.
+- `cmd/autochamados/main.go`: CLI flags (`--manual`, `--inicio`, `--fim`), daily 10:00 cron scheduler, 3-tier funnel, and daemon orchestration.
+
+## 3. Mandatory Fixes & Target Behavior
+
+### `internal/chatwoot/client.go` & `internal/llm/sanitizer.go` — CNPJ Historical Fallback
+- **Do not discard immediately on missing current CNPJ**: When the current conversation messages and contact attributes do not contain a valid CNPJ, query previous conversations/messages for the same Chatwoot contact (`contact_id`) or BadgerDB history before discarding.
+- **Strict discard rule**: Only skip/discard a ticket for missing CNPJ after exhausting the contact's conversation history without finding a valid 14-digit CNPJ.
+
+### `internal/erp/client.go` — Pagination, Cleanup & Diff-Based Upsert
+- **ERP pagination & date stop (`SyncAndCleanRange` & link lookup)**: Align paginated listing with the ERP's `/api/atendimentos/pagina?escopo=todos&pagina=N&tamanhoPagina=50` contract (reading `items` and `totalPaginas` while remaining compatible with existing envelopes) and stop scanning once `dataChamado < startDate` when ordered descending, avoiding unnecessary full-history scans.
+- **Safe orphan cleanup (`SyncAndCleanRange`)**: Never blindly `DELETE` every record with empty `linkWhatsapp` if it could remove legitimate manual tickets created directly in the ERP; restrict cleanup strictly to records identifiable as bot/sync artifacts within the target window.
+- **First send (`POST /api/atendimentos`)**: Follow the monolith payload baseline for initial ticket creation.
+- **Selective diff update (`PUT /api/atendimentos/{id}`)**: Prepare `UpsertTicket` and ERP payload builders so updates compare the new state against the existing ERP/BadgerDB record:
+  - **Unchanged fields**: Preserve existing date/time fields (`DataChamado`, `HoraChamado`, `HoraInicioEfetivo`, `DataFinalizacao`, `HoraFinalizacao`) and any other fields whose values have not changed.
+  - **Changed fields**: Send updated values only when they differ (e.g., updated `Descricao`, `Status`, `Motivos`, `Assuntos`).
+  - **Additional / missing fields**: Include any newly populated fields; if an expected update field has no value available, append an explicit explanatory note/comment (e.g., in `descricao` or the designated ERP comment/observation field) explaining why that field could not be populated.
+- **Missing ERP client safety**: When `POST /api/clientes` is forbidden/unavailable or client lookup misses in non-registration flows, handle `clienteSemCadastro` / empty `codigoCliente` safely without corrupting state.
+
+### `cmd/autochamados/main.go` & `internal/sla/engine.go`
+- **Active agent cycle timestamps**: Align `HoraChamado` and `HoraInicioEfetivo` with the active human responder's first reply and the preceding customer message that triggered it (preserving `HoraInicioEfetivo >= HoraChamado`), and keep `DataFinalizacao` / `HoraFinalizacao` consistent when resolved.
+- **Payload & WhatsApp link hygiene**:
+  - Never serialize `assuntos` as `null`; emit an empty JSON object `{}` when there are no subjects.
+  - Preserve `/team/%d` in `linkWhatsapp` when `ChatwootTeamID > 0` (`%s/app/accounts/%d/team/%d/conversations/%d`) and `%s/app/accounts/%d/conversations/%d` otherwise.
+  - Keep ERP status constants aligned with the ERP backend contract.
+- **Bot / integration isolation (`internal/sla/engine.go`)**: Treat integration/bot accounts (such as `Zapeficaz` / `agent_id == 1` or configured bot IDs) as non-human agents so they do not become `FinalAgentName` or distort human first-response metrics.
+- **Department fallback**: Handle agents not linked to a Chatwoot team cleanly without breaking timeline calculation.
+
+### `internal/llm/worker.go` & `internal/llm/sanitizer.go`
+- **LLM prompt/payload baseline**: Keep the LLM evaluation input/output structure aligned with the proven monolith baseline.
+- **Catalog consistency (`sanitizeAgainstCatalog`)**: Every key present in `assuntos` MUST exist in `motivos` (and vice-versa for selected valid motivos), preventing master-detail payload mismatches (`400/422` in ERP).
+- **No forced technical classification**: If the conversation is only a greeting/triage/CNPJ or purely administrative/financial without a system/technical demand, use `"Não Aplicável"` (or discard/skip appropriately) instead of guessing unrelated technical motifs like `"Análise de relatórios"` or `"Curva ABC"`.
+- **Sensitive data & customer name hygiene**:
+  - Never include remote access passwords (AnyDesk/TeamViewer/etc.) or personal phone numbers in `descricao`.
+  - Never put greetings, company/pharmacy suffixes (`LTDA`, `ME`, `EPP`, `FARMA`, `GRUPOFARMA`, `ADM`), or numeric codes (`COD ...`) in `nomePessoaAtendida`; use `null` if unknown.
+- **Closure & inactivity rules**: Detect closed conversations cleanly (not only exact lowercase substring `"conversa encerrada"`) and avoid polluting resolved tickets with empty satisfaction/bot/inactivity loops.
+
+### `internal/config/config.go` & `config.example.json`
+- Keep `config.example.json` matching `Config` JSON fields, and validate required runtime fields cleanly.
+- Align `ResolveWindow()` behavior so daily cron (`10:00`) respects `last_run - safety_overlap` without unexpected full-history scans.
+
+### `internal/api/server.go` & `cmd/autochamados/main.go`
+- Keep `POST /api/worker/run` window defaults safe (do not accidentally trigger multi-month reprocessing when date parameters are omitted), and accept `data_inicio` / `data_fim` in JSON body as well as `inicio` / `fim` query params.
+- Keep the 3-tier funnel intact:
+  1. Same `ContentHash` and same `Status` -> skip (`0` LLM tokens, `0` ERP writes).
+  2. Same `ContentHash` and changed `Status` -> reuse cached LLM fields, refresh SLA/status, diff-based `PUT` to ERP (`0` LLM tokens).
+  3. New or changed `ContentHash` -> resolve CNPJ (with historical fallback), process via LLM worker pool, ensure client by CNPJ, upsert ERP ticket (`POST` or diff-based `PUT`), and persist state/SLA in BadgerDB.
+
+## 4. Backlog de correções (fonte única da verdade)
+- O backlog técnico completo (falhas, pontos cegos, melhorias e etapas E0..E11) está
+  em `PLANO_DE_CORRECOES.md` na raiz do repositório. Antes de iniciar qualquer correção,
+  leia a etapa correspondente nesse arquivo.
+- **Execute uma etapa por vez, na ordem do plano**, atualizando a coluna `Status` do
+  plano ao concluir. Verifique SEMPRE com `go build ./...` e `go test ./...`.
+- **Não regredir** os contratos da seção 3; novas correções devem preservá-los.
+- **Segurança:** TLS (`insecure_skip_verify`) deve ser configurável com default `false`;
+  a API interna deve permitir bind em `127.0.0.1` e token opcional antes de expor
+  `/api/worker/run`.
+
+## 5. Convergência E12..E17 (não regredir)
+- **Responsável:** `GET /api/responsaveis` → `erp.ResolveResponsavelIDWithFallback` (Nome →
+  Usuario → token único; ambiguidade não adivinha; fallback `default_responsavel_id`).
+  `atendenteResponsavel` (ID numérico) vai no POST e no diff do PATCH.
+- **Update:** `PATCH /api/atendimentos/{id}` é o verbo primário; fallback `PUT` em 404/405 e
+  `POST` se o atendimento não existir mais.
+- **Cenários:** `POST_NOVO`, `PATCH_SOMENTE_TIMELINE`, `PATCH_EM_ANDAMENTO`,
+  `PATCH_CORRECAO_DONO` (contabilizados em `cycleStats` e em `dryRunEntry.Decisao`).
+- **Outbound:** conversa iniciada pelo atendente ancora `ChamadoAt`/`InicioEfetivoAt` na
+  primeira resposta; `dataAtendimento` usa o marco de abertura (`chamadoAt`) com fallback
+  para criação/primeira resposta.
+- **Runtime:** lock entre processos (`internal/lock`), checkpoint incremental separado
+  (`internal/statefile`, `state_dir/auto_checkpoint.json`), alerta não-bloqueante em
+  `logs_dir/falhas.log`; diretórios `state_dir`/`lock_dir`/`logs_dir`; modos CLI
+  `--corrigir-dono`, `--pontual`, `--retroativo`.

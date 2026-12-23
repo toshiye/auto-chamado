@@ -43,8 +43,12 @@ type contactHistoryStats struct {
 	Calls int
 	// Hits é quantos lookups foram atendidos pelo cache (positivos e negativos).
 	Hits int
-	// Timing é o custo das buscas efetivas (hits não entram).
+	// Timing é o custo das buscas efetivas (hits não entram). Total é a SOMA das
+	// chamadas concorrentes e pode exceder o wall-clock da fase.
 	Timing timingSnapshot
+	// Duration é o tempo de parede (wall-clock) da fase de prefetch (busca paralela no
+	// histórico do contato). É o único valor que pode ser subtraído do total pré-LLM.
+	Duration time.Duration
 }
 
 // contactHistoryCache memoiza o fallback de CNPJ no histórico do contato por contact_id
@@ -62,6 +66,8 @@ type contactHistoryCache struct {
 	calls  int
 	hits   int
 	timing timingCounter
+	// prefetchDuration é o tempo de parede (wall-clock) acumulado das chamadas a Prefetch.
+	prefetchDuration time.Duration
 }
 
 // newContactHistoryCache cria o cache para um ciclo. concurrency <= 0 vira 1.
@@ -148,6 +154,15 @@ func (c *contactHistoryCache) Prefetch(requests []contactHistoryRequest) {
 		return
 	}
 
+	// Wall-clock da fase: é o valor usado no breakdown pré-LLM (a soma das chamadas em
+	// Timing.Total é concorrente e pode exceder este tempo).
+	prefetchStarted := time.Now()
+	defer func() {
+		c.mu.Lock()
+		c.prefetchDuration += time.Since(prefetchStarted)
+		c.mu.Unlock()
+	}()
+
 	unique := make([]contactHistoryRequest, 0, len(requests))
 	seen := make(map[int]bool, len(requests))
 	for _, req := range requests {
@@ -205,6 +220,7 @@ func (c *contactHistoryCache) Snapshot() contactHistoryStats {
 		Contacts: len(c.entries),
 		Calls:    c.calls,
 		Hits:     c.hits,
+		Duration: c.prefetchDuration,
 	}
 	c.mu.Unlock()
 	stats.Timing = c.timing.snapshot()

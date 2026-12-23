@@ -86,8 +86,9 @@ type SyncResult struct {
 	// haver evidência de que tenham sido criados por este fluxo de sincronização
 	// (podem ser atendimentos manuais lançados diretamente no ERP).
 	Protected int
-	// OutsideWindow conta atendimentos sem linkWhatsapp que ficaram fora da janela
-	// solicitada; nunca são excluídos, mesmo que pareçam artefatos do fluxo.
+	// OutsideWindow conta atendimentos (com ou sem linkWhatsapp) cuja dataChamado caiu
+	// fora da janela solicitada — mais recentes que endDate ou anteriores a startDate,
+	// inclusive com data ausente/inválida. Nunca são indexados nem excluídos.
 	OutsideWindow int
 }
 
@@ -363,9 +364,21 @@ func (c *Client) SyncAndCleanRange(store *storage.Store, start, end time.Time, d
 
 		for _, item := range items {
 			result.Scanned++
+			// A listagem do ERP é decrescente por dataChamado: ao alcançar registros
+			// anteriores ao piso startDate, a paginação pode parar depois desta página.
 			if isBeforeDate(item.DataChamado, startDate) {
 				reachedOlderThanWindow = true
 			}
+
+			// Teto da janela: itens mais recentes que endDate (topo da listagem decrescente)
+			// ou com data ausente/inválida não pertencem à varredura solicitada. São contados
+			// como fora da janela e ignorados — sem indexar e sem excluir —, enquanto a
+			// paginação segue descendo até o piso startDate.
+			if !isWithinWindow(item.DataChamado, startDate, endDate) {
+				result.OutsideWindow++
+				continue
+			}
+
 			link := ""
 			if item.LinkWhatsapp != nil {
 				link = strings.TrimSpace(*item.LinkWhatsapp)
@@ -373,12 +386,8 @@ func (c *Client) SyncAndCleanRange(store *storage.Store, start, end time.Time, d
 
 			if link == "" {
 				// Nunca apagar "no escuro": um atendimento sem linkWhatsapp pode ter sido
-				// lançado manualmente no ERP. A limpeza só considera registros dentro da
-				// janela alvo e com evidência de origem no próprio fluxo de sincronização.
-				if !isWithinWindow(item.DataChamado, startDate, endDate) {
-					result.OutsideWindow++
-					continue
-				}
+				// lançado manualmente no ERP. A limpeza só considera registros com
+				// evidência de origem no próprio fluxo de sincronização.
 				record, managed := c.managedTicketRecord(store, item)
 				if !managed {
 					result.Protected++
@@ -1859,6 +1868,13 @@ func appendAutomationNotes(descricao string, notes []string) string {
 		sb.WriteString(cleanNote)
 	}
 	return sb.String()
+}
+
+// IsTerminalStatus expõe a regra de encerramento do ERP (mesma semântica de
+// isResolvedStatus) para que o funil possa auditar chamados já terminais sem duplicar
+// a lista de marcadores.
+func IsTerminalStatus(status string) bool {
+	return isResolvedStatus(status)
 }
 
 // isResolvedStatus identifica status de encerramento usados pelo ERP.

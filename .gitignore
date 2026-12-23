@@ -57,6 +57,7 @@ dry_run_atendimentos_*.json
 context_output.txt
 go_context_output.txt
 *.log
+postman/payload_local_*.json
 
 Runtime State and Locks
 

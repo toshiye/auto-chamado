@@ -66,7 +66,10 @@ type AnalysisOutput struct {
 	Assuntos           map[string][]string
 	Rede               *string
 	Attempts           int
-	Err                error
+	// Duration é o tempo total gasto no job (inclui retries de rate limit e o retry
+	// corretivo de JSON). Usado no dead-letter para diagnóstico.
+	Duration time.Duration
+	Err      error
 }
 
 // JobPreparation consolida a conversa saneada, a resolução de CNPJ (com fallback histórico) e
@@ -147,6 +150,8 @@ type llmRequest struct {
 	Model          string             `json:"model"`
 	Messages       []llmMessage       `json:"messages"`
 	ResponseFormat *llmResponseFormat `json:"response_format,omitempty"`
+	// Temperature só é enviada no retry corretivo de JSON inválido (schema estrito).
+	Temperature *float64 `json:"temperature,omitempty"`
 }
 
 type llmResponse struct {
@@ -584,7 +589,15 @@ feed:
 // 429/5xx e, no sucesso, aplica o pipeline determinístico do sanitizer (higienização de dados
 // sensíveis e do nome da pessoa, consistência motivo x assunto no catálogo oficial e
 // substituição por "Não Aplicável" quando não existe demanda técnica real).
+// ProcessOne executa o job medindo a duração total (usada em log e dead-letter).
 func (c *Client) ProcessOne(ctx context.Context, job AnalysisJob) AnalysisOutput {
+	start := time.Now()
+	out := c.processOne(ctx, job)
+	out.Duration = time.Since(start)
+	return out
+}
+
+func (c *Client) processOne(ctx context.Context, job AnalysisJob) AnalysisOutput {
 	out := AnalysisOutput{
 		ChatwootID:  job.ChatwootID,
 		ContentHash: job.ContentHash,
@@ -781,20 +794,65 @@ func backoffDelay(attempt int) time.Duration {
 	return delay + jitter
 }
 
+// llmCallOptions ajusta uma chamada à LLM. StrictJSON é usado apenas no retry corretivo
+// disparado quando a resposta anterior não foi um JSON interpretável.
+type llmCallOptions struct {
+	StrictJSON bool
+}
+
+// strictRetryTemperature é a temperatura usada no retry corretivo de JSON inválido: baixa,
+// para reduzir variação criativa do modelo e favorecer JSON estrito.
+const strictRetryTemperature = 0.1
+
+// strictJSONReminder é anexado ao prompt de sistema no retry corretivo (≤1 por job).
+const strictJSONReminder = `ATENÇÃO (correção de formato): a sua resposta anterior NÃO era um JSON válido.
+Responda APENAS com um único objeto JSON RFC 8259, sem markdown (nada de ` + "```" + `), sem texto antes ou depois,
+sem comentários e sem vírgula final, contendo exatamente as chaves:
+"nomePessoaAtendida" (string ou null), "descricao" (string), "motivo" (string),
+"motivos" (array de strings), "assuntos" (objeto {motivo: [assuntos]}), "rede" (string ou null).`
+
+// callLLM envia o job à LLM e interpreta o conteúdo como JSON do schema de análise.
+// Quando a resposta não é um JSON interpretável (mesmo após as correções determinísticas),
+// faz no máximo UM retry corretivo com schema estrito e temperatura baixa.
 func (c *Client) callLLM(ctx context.Context, job AnalysisJob) (*llmAnalysis, error) {
+	analysis, err := c.callLLMWithOptions(ctx, job, llmCallOptions{})
+	if err == nil {
+		return analysis, nil
+	}
+
+	var jsonErr *invalidLLMJSONError
+	if !errors.As(err, &jsonErr) {
+		return nil, err
+	}
+	log.Printf("[LLM JSON] Conversa %d: JSON inválido (%v; %d bytes; trecho: %q). Repetindo 1x com schema estrito e temperatura %.1f.",
+		job.ChatwootID, jsonErr.Err, jsonErr.Length, jsonErr.Snippet, strictRetryTemperature)
+
+	return c.callLLMWithOptions(ctx, job, llmCallOptions{StrictJSON: true})
+}
+
+func (c *Client) callLLMWithOptions(ctx context.Context, job AnalysisJob, opts llmCallOptions) (*llmAnalysis, error) {
 	if strings.TrimSpace(c.cfg.LLMAPIURL) == "" {
 		return nil, markPermanent(errors.New("llm_api_url não configurada no config.json"))
 	}
 
 	catalog, redes := c.getCatalog()
 
+	systemPrompt := buildSystemPrompt(job.TransferSummary, catalog, redes)
+	if opts.StrictJSON {
+		systemPrompt += "\n\n" + strictJSONReminder
+	}
+
 	payload := llmRequest{
 		Model:          c.cfg.LLMModel,
 		ResponseFormat: &llmResponseFormat{Type: "json_object"},
 		Messages: []llmMessage{
-			{Role: "system", Content: buildSystemPrompt(job.TransferSummary, catalog, redes)},
+			{Role: "system", Content: systemPrompt},
 			{Role: "user", Content: job.CompactPrompt},
 		},
+	}
+	if opts.StrictJSON {
+		temperature := strictRetryTemperature
+		payload.Temperature = &temperature
 	}
 
 	body, err := json.Marshal(payload)
@@ -841,12 +899,9 @@ func (c *Client) callLLM(ctx context.Context, job AnalysisJob) (*llmAnalysis, er
 		return nil, errors.New("conteúdo vazio retornado pela LLM")
 	}
 
-	var analysis llmAnalysis
-	if err := json.Unmarshal([]byte(cleanJSONPayload(content)), &analysis); err != nil {
-		return nil, fmt.Errorf("erro ao interpretar o JSON da LLM: %w", err)
-	}
-
-	return &analysis, nil
+	// Interpretação endurecida: correções determinísticas de JSON (fence, texto solto,
+	// vírgula final, delimitador trocado etc.) antes de desistir do conteúdo.
+	return parseLLMAnalysisContent(content)
 }
 
 func cleanJSONPayload(raw string) string {

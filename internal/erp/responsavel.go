@@ -161,6 +161,7 @@ var responsavelAliases = map[string]string{
 	"vinicius- desenvolvimento":  "vinicius (desenvolvimento)",
 	"vinicius - desenvolvimento": "vinicius (desenvolvimento)",
 	"lucas ciacci":               "lucas ciaci",
+	"Welinton":                   "Tone",
 }
 
 // applyResponsavelAlias converte variações conhecidas de nome/usuário do Chatwoot para o

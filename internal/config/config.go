@@ -83,6 +83,10 @@ type Config struct {
 	DefaultStartDate     string `json:"default_start_date"`
 	SafetyOverlapMinutes int    `json:"safety_overlap_minutes"`
 	DryRun               bool   `json:"dry_run"`
+	// DryRunSkipLLM (opt-in, apenas em dry-run) impede chamadas à LLM: conversas que
+	// cairiam no estágio 3 são registradas no relatório com decisão DRY_RUN_SEM_LLM e
+	// 0 tokens consumidos. Sem a flag o dry-run mantém o comportamento padrão (LLM).
+	DryRunSkipLLM bool `json:"dry_run_skip_llm"`
 
 	// InsecureSkipVerify desabilita a validação TLS das chamadas externas. O padrão
 	// seguro é false; habilite apenas para certificados autoassinados conhecidos.
@@ -129,8 +133,10 @@ type CLIOptions struct {
 	Retroativo   bool
 	CorrigirDono bool
 	DryRun       bool
-	StartDate    string
-	EndDate      string
+	// DryRunSkipLLM é o opt-in de dry-run sem LLM (flag --dry-run-sem-llm).
+	DryRunSkipLLM bool
+	StartDate     string
+	EndDate       string
 }
 
 // ExecutionWindow define a janela temporal exata de captura no fuso America/Sao_Paulo.
@@ -149,6 +155,7 @@ func ParseCLI() CLIOptions {
 	flag.BoolVar(&opts.Retroativo, "retroativo", false, "Reprocessa a janela informada ignorando o checkpoint incremental")
 	flag.BoolVar(&opts.CorrigirDono, "corrigir-dono", false, "Corrige apenas o atendenteResponsavel dos chamados existentes (sem LLM)")
 	flag.BoolVar(&opts.DryRun, "dry-run", false, "Simula o ciclo sem enviar POST/PATCH ao ERP, salvando um arquivo JSON local")
+	flag.BoolVar(&opts.DryRunSkipLLM, "dry-run-sem-llm", false, "Em dry-run, não chama a LLM (0 tokens); conversas do estágio 3 entram no relatório como DRY_RUN_SEM_LLM")
 	flag.StringVar(&opts.StartDate, "inicio", "", "Data inicial da janela manual no formato YYYY-MM-DD")
 	flag.StringVar(&opts.EndDate, "fim", "", "Data final da janela manual no formato YYYY-MM-DD")
 	flag.Parse()

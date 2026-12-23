@@ -25,6 +25,39 @@ type Client struct {
 	// requestGate limita as requisições HTTP simultâneas ao Chatwoot (rate limit
 	// cooperativo entre o worker pool principal e as buscas de histórico).
 	requestGate chan struct{}
+	// pageLookahead sobrescreve conversationPageLookahead quando > 0 (ver
+	// SetConversationPageLookahead). Zero mantém o default especulativo.
+	pageLookahead int
+}
+
+// maxConversationPageLookahead limita o lookahead configurável: lotes muito grandes
+// desperdiçam requisições quando a paginação para no meio deles.
+const maxConversationPageLookahead = 4
+
+// SetConversationPageLookahead ajusta quantas páginas seguintes podem ser buscadas em
+// paralelo depois de uma página cheia. Use 1 para paginação estritamente sequencial
+// (menor gasto de rate limit, maior latência); valores acima de maxConversationPageLookahead
+// são limitados. Zero/negativo restaura o default (conversationPageLookahead).
+//
+// A parada antecipada e o descarte de páginas especulativas continuam valendo, então o
+// resultado da listagem não muda — só o custo/latência da paginação.
+func (c *Client) SetConversationPageLookahead(pages int) {
+	if pages <= 0 {
+		c.pageLookahead = 0
+		return
+	}
+	if pages > maxConversationPageLookahead {
+		pages = maxConversationPageLookahead
+	}
+	c.pageLookahead = pages
+}
+
+// effectivePageLookahead devolve o lookahead em vigor (configurado ou default).
+func (c *Client) effectivePageLookahead() int {
+	if c.pageLookahead > 0 {
+		return c.pageLookahead
+	}
+	return conversationPageLookahead
 }
 
 func NewClient(httpClient *http.Client, cfg *config.Config) *Client {
@@ -142,6 +175,8 @@ const (
 	// maxHistoryMessages limita quantas mensagens históricas são carregadas para a busca de CNPJ.
 	maxHistoryMessages = 500
 	// contactConversationsPageSize é o tamanho de página esperado na API do Chatwoot.
+	// É apenas o valor inicial: cada listagem calibra o tamanho efetivo com o que a API
+	// realmente devolve (ver advanceContactPageSize), como já ocorre na listagem global.
 	contactConversationsPageSize = 20
 	// maxContactConversationPages limita a paginação das listagens usadas no histórico.
 	maxContactConversationPages = 20
@@ -156,7 +191,8 @@ const (
 	chatwootMaxConcurrentRequests = 8
 	// conversationPageLookahead é quantas páginas seguintes podem ser buscadas em paralelo
 	// depois que uma página cheia foi processada. A parada antecipada continua valendo:
-	// páginas especulativas além do ponto de parada são descartadas.
+	// páginas especulativas além do ponto de parada são descartadas. É o default: o valor
+	// pode ser ajustado por SetConversationPageLookahead (1 = sequencial, sem descarte).
 	conversationPageLookahead = 2
 )
 
@@ -417,6 +453,12 @@ func (c *Client) FetchConversationsContext(ctx context.Context, window config.Ex
 // artificial de páginas: a paginação é controlada pela janela de execução e pelos
 // critérios naturais de parada acima; enquanto o Chatwoot devolver páginas cheias com
 // atividade dentro da janela, a varredura continua.
+//
+// Semântica da janela: uma conversa é capturada apenas quando sua atividade
+// (last_activity_at, com fallback updated_at/created_at) cai em [window.Start, window.End].
+// A atividade posterior a window.End é ignorada (ex.: conversa reaberta depois do período
+// auditado) sem interromper a varredura, que só para ao alcançar atividade anterior a
+// window.Start.
 func (c *Client) FetchConversationsContextWithStats(ctx context.Context, window config.ExecutionWindow) ([]Conversation, ConversationListStats, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -450,7 +492,7 @@ func (c *Client) FetchConversationsContextWithStats(ctx context.Context, window 
 			return finish(nil, fmt.Errorf("falha ao consultar página %d de conversas: %w", page, err))
 		}
 
-		batchSize := conversationPageLookahead
+		batchSize := c.effectivePageLookahead()
 		if page == 1 || batchSize < 1 {
 			// Só compensa especular páginas depois de confirmar que a página 1 veio cheia.
 			batchSize = 1
@@ -533,8 +575,6 @@ func (c *Client) FetchConversationsContextWithStats(ctx context.Context, window 
 				seen[conv.ID] = true
 				newIDs++
 
-				createdTime := time.Unix(conv.CreatedAt, 0).In(config.BrLocation)
-
 				// Como a listagem vem ordenada por last_activity_at_desc, se a atividade for anterior ao início da janela,
 				// todas as páginas seguintes também serão mais antigas.
 				if activityTime.Before(window.Start) {
@@ -542,13 +582,15 @@ func (c *Client) FetchConversationsContextWithStats(ctx context.Context, window 
 					continue
 				}
 
-				// Considera a conversa se ela foi criada OU teve atividade dentro da janela [Start, End]
-				inWindow := (activityTime.Equal(window.Start) || activityTime.After(window.Start)) &&
-					(createdTime.Equal(window.End) || createdTime.Before(window.End))
-
-				if inWindow {
-					validConversations = append(validConversations, conv)
+				// Teto da janela: a atividade (last_activity_at, com fallback updated_at/created_at)
+				// precisa cair em [Start, End]. Conversas com atividade posterior a End (ex.: reabertas
+				// depois do período auditado) ainda não pertencem à varredura e são ignoradas; a
+				// paginação continua descendo (ordem decrescente) até alcançar o piso Start.
+				if activityTime.After(window.End) {
+					continue
 				}
+
+				validConversations = append(validConversations, conv)
 			}
 			if !oldestActivity.IsZero() {
 				stats.OldestActivity = oldestActivity
@@ -750,6 +792,7 @@ func (c *Client) FetchContactConversationsContext(ctx context.Context, contactID
 	conversations := make([]Conversation, 0, maxConversations)
 	seen := make(map[int]bool, maxConversations)
 	var lastErr error
+	effectivePageSize := contactConversationsPageSize
 
 	for page := 1; page <= maxContactConversationPages && len(conversations) < maxConversations; page++ {
 		if err := ctx.Err(); err != nil {
@@ -770,6 +813,7 @@ func (c *Client) FetchContactConversationsContext(ctx context.Context, contactID
 		if len(payload) == 0 {
 			break
 		}
+		effectivePageSize = advanceContactPageSize(effectivePageSize, len(payload))
 
 		for _, conv := range payload {
 			if seen[conv.ID] {
@@ -782,7 +826,7 @@ func (c *Client) FetchContactConversationsContext(ctx context.Context, contactID
 			}
 		}
 
-		if len(payload) < contactConversationsPageSize {
+		if len(payload) < effectivePageSize {
 			break
 		}
 	}
@@ -792,6 +836,19 @@ func (c *Client) FetchContactConversationsContext(ctx context.Context, contactID
 	}
 
 	return conversations, nil
+}
+
+// advanceContactPageSize calibra o tamanho de página esperado da listagem por contato com o
+// tamanho real devolvido pelo Chatwoot (mesma ideia do effectivePageSize da listagem global).
+// Numa API que devolve 25 itens por página, parar apenas em "< 20" faria a varredura pedir
+// uma página extra inútil quando a última página viesse com 20..24 itens. Usando o maior
+// tamanho já visto como referência, a página final é detectada corretamente e a paginação
+// para na hora — menos requisições no fallback histórico de CNPJ.
+func advanceContactPageSize(effective, returned int) int {
+	if returned > effective {
+		return returned
+	}
+	return effective
 }
 
 // scanConversationsByContact é o fallback para instalações do Chatwoot que não expõem a listagem
@@ -807,6 +864,7 @@ func (c *Client) scanConversationsByContact(ctx context.Context, contactID, maxC
 
 	conversations := make([]Conversation, 0, maxConversations)
 	seen := make(map[int]bool, maxConversations)
+	effectivePageSize := contactConversationsPageSize
 
 	for page := 1; page <= maxContactConversationPages && len(conversations) < maxConversations; page++ {
 		if ctx.Err() != nil {
@@ -826,6 +884,7 @@ func (c *Client) scanConversationsByContact(ctx context.Context, contactID, maxC
 		if len(payload) == 0 {
 			break
 		}
+		effectivePageSize = advanceContactPageSize(effectivePageSize, len(payload))
 
 		for _, conv := range payload {
 			if seen[conv.ID] || ContactIDOf(conv) != contactID {
@@ -838,7 +897,7 @@ func (c *Client) scanConversationsByContact(ctx context.Context, contactID, maxC
 			}
 		}
 
-		if len(payload) < contactConversationsPageSize {
+		if len(payload) < effectivePageSize {
 			break
 		}
 	}

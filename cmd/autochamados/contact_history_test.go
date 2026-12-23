@@ -218,6 +218,10 @@ func TestContactHistoryCachePrefetchBoundsConcurrency(t *testing.T) {
 	if stats.Hits != 0 {
 		t.Fatalf("hits = %d, esperado 0 antes de qualquer lookup", stats.Hits)
 	}
+	// O wall-clock da fase de prefetch é medido à parte da soma das chamadas concorrentes.
+	if stats.Duration <= 0 {
+		t.Fatalf("Duration (wall-clock do prefetch) = %v, esperado > 0", stats.Duration)
+	}
 
 	// Segundo prefetch com os mesmos contatos não deve gerar nenhuma nova busca.
 	cache.Prefetch(requests)

@@ -63,6 +63,30 @@ func (t *timingCounter) snapshot() timingSnapshot {
 	}
 }
 
+// preLLMRest devolve o tempo do funil pré-LLM que não foi atribuído às fases medidas.
+//
+// A conta usa SEMPRE tempo de parede (wall-clock) das fases. A soma das durações de
+// chamadas feitas em goroutines concorrentes pode exceder o wall-clock do lote inteiro e,
+// por isso, nunca deve ser subtraída do total (isso inflava o "restante" e o total
+// impresso no breakdown da etapa 5). Fases negativas são ignoradas e o resultado nunca é
+// negativo.
+func preLLMRest(total time.Duration, phases ...time.Duration) time.Duration {
+	if total <= 0 {
+		return 0
+	}
+	var accounted time.Duration
+	for _, phase := range phases {
+		if phase > 0 {
+			accounted += phase
+		}
+	}
+	rest := total - accounted
+	if rest < 0 {
+		return 0
+	}
+	return rest
+}
+
 // formatDuration arredonda para milissegundos para manter os logs de timing legíveis.
 func formatDuration(d time.Duration) string {
 	if d < 0 {

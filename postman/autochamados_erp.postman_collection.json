@@ -1,0 +1,156 @@
+{
+  "info": {
+    "name": "AutoChamados - ERP Atendimentos",
+    "description": "Collection de teste manual dos endpoints do ERP usados pelo AutoChamados (contrato erp.TicketPayload / buildCreatePayload / buildUpdatePayload).\n\n1) Rode 'POST /api/auth/login' para gravar o cookie de sessao (o cliente Go usa CookieJar + /api/auth/login).\n2) Use 'POST /api/atendimentos' para criar (payload canonico completo).\n3) Use 'PATCH /api/atendimentos/{{erpTicketId}}' para atualizar enviando SOMENTE o diff (o codigo cai para PUT em 404/405).\n\nO body do POST abaixo e um EXEMPLO SANITIZADO (mesma estrutura do payload real). Para o teste com dados reais, cole o conteudo de postman/payload_local_158754_post.json.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "erpBaseUrl", "value": "https://erp.suaempresa.com.br" },
+    { "key": "erpUsuario", "value": "" },
+    { "key": "erpSenha", "value": "" },
+    { "key": "erpTicketId", "value": "1" }
+  ],
+  "item": [
+    {
+      "name": "Auth",
+      "item": [
+        {
+          "name": "POST /api/auth/login (cookie de sessao)",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"usuario\": \"{{erpUsuario}}\",\n  \"senha\": \"{{erpSenha}}\"\n}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": {
+              "raw": "{{erpBaseUrl}}/api/auth/login",
+              "host": ["{{erpBaseUrl}}"],
+              "path": ["api", "auth", "login"]
+            },
+            "description": "Login do ERP (internal/auth/manager.go: LoginERP). A resposta deve gravar o cookie de sessao no cookie jar do Postman; o cliente Go valida que existe cookie apos o login."
+          }
+        }
+      ]
+    },
+    {
+      "name": "Atendimentos",
+      "item": [
+        {
+          "name": "POST /api/atendimentos (criar - payload canonico)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const res = pm.response.json();",
+                  "const id = res && (res.id || (res.data && res.data.id));",
+                  "if (id) { pm.collectionVariables.set('erpTicketId', String(id)); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Accept", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"codigoCliente\": \"00000000001\",\n  \"clienteSemCadastro\": false,\n  \"cnpj\": \"00.000.000/0001-91\",\n  \"nomePessoaAtendida\": \"Cliente Teste\",\n  \"dataAtendimento\": \"2026-12-04\",\n  \"dataChamado\": \"2026-12-04\",\n  \"horaChamado\": \"10:19\",\n  \"dataInicioEfetivo\": \"2026-12-04\",\n  \"horaInicioEfetivo\": \"10:33\",\n  \"dataFinalizacao\": null,\n  \"horaFinalizacao\": null,\n  \"motivos\": [\n    \"Solicitação ao desenvolvimento\",\n    \"Análise de relatórios\",\n    \"Duvidas\"\n  ],\n  \"assuntos\": {\n    \"Solicitação ao desenvolvimento\": [\"Kanban\"],\n    \"Análise de relatórios\": [\"Relatórios de venda\"],\n    \"Duvidas\": [\"Duvidas Gerais sobre o sistema, detalhar na descrição\"]\n  },\n  \"descricao\": \"EXEMPLO SANITIZADO - substituir pelo conteudo de postman/payload_local_158754_post.json\",\n  \"linkWhatsapp\": \"https://chatwoot.exemplo.com.br/app/accounts/1/conversations/1\",\n  \"status\": \"EM_ANDAMENTO\",\n  \"lojaEhRede\": false,\n  \"rede\": null,\n  \"slaTimeline\": [\n    {\n      \"usuarioId\": 1,\n      \"usuarioNome\": \"Atendente Teste\",\n      \"inicioEm\": \"2026-12-04T10:33:24\",\n      \"fimEm\": \"2026-12-04T11:00:00\",\n      \"horas\": 0.44\n    }\n  ],\n  \"atendenteResponsavel\": 1\n}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": {
+              "raw": "{{erpBaseUrl}}/api/atendimentos",
+              "host": ["{{erpBaseUrl}}"],
+              "path": ["api", "atendimentos"]
+            },
+            "description": "POST de criacao (internal/erp/client.go: createTicket -> buildCreatePayload). Campos canonicos sempre presentes; clienteSemCadastro derivado de codigoCliente vazio; assuntos nunca null ({} quando vazio); dataAtendimento herda dataChamado quando ausente; status default ABERTO. No codigo ha deduplicacao previa por linkWhatsapp."
+          }
+        },
+        {
+          "name": "PATCH /api/atendimentos/{id} (diff)",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Accept", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"status\": \"RESOLVIDO\",\n  \"dataFinalizacao\": \"2026-12-10\",\n  \"horaFinalizacao\": \"15:11\",\n  \"motivos\": [\"Não Aplicável\"],\n  \"assuntos\": {\n    \"Não Aplicável\": [\"Orientacoes fora do escopo do suporte\"]\n  },\n  \"atendenteResponsavel\": 21\n}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": {
+              "raw": "{{erpBaseUrl}}/api/atendimentos/{{erpTicketId}}",
+              "host": ["{{erpBaseUrl}}"],
+              "path": ["api", "atendimentos", "{{erpTicketId}}"]
+            },
+            "description": "Atualizacao por diff (internal/erp/client.go: updateTicket -> buildUpdatePayload). Envia apenas campos alterados; datas/horas iguais sao omitidas; reabertura (sair de RESOLVIDO com finalizacao ja gravada) envia dataFinalizacao/horaFinalizacao = null; campos sem valor recebem nota automatica na descricao. Verbo primario PATCH, com fallback PUT em 404/405 e POST se o atendimento nao existir mais."
+          }
+        },
+        {
+          "name": "PUT /api/atendimentos/{id} (fallback do PATCH)",
+          "request": {
+            "method": "PUT",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Accept", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"status\": \"EM_ANDAMENTO\"\n}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": {
+              "raw": "{{erpBaseUrl}}/api/atendimentos/{{erpTicketId}}",
+              "host": ["{{erpBaseUrl}}"],
+              "path": ["api", "atendimentos", "{{erpTicketId}}"]
+            },
+            "description": "Fallback usado pelo cliente Go quando o ERP responde 404/405 ao PATCH. Mesmo corpo do PATCH (somente diff)."
+          }
+        },
+        {
+          "name": "GET /api/atendimentos/{id} (detalhe)",
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "Accept", "value": "application/json" }
+            ],
+            "url": {
+              "raw": "{{erpBaseUrl}}/api/atendimentos/{{erpTicketId}}",
+              "host": ["{{erpBaseUrl}}"],
+              "path": ["api", "atendimentos", "{{erpTicketId}}"]
+            },
+            "description": "Leitura do atendimento atual (internal/erp/client.go: fetchTicketDetail), usada como base do diff antes do PATCH."
+          }
+        },
+        {
+          "name": "GET /api/atendimentos/pagina (listagem paginada)",
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "Accept", "value": "application/json" }
+            ],
+            "url": {
+              "raw": "{{erpBaseUrl}}/api/atendimentos/pagina?escopo=todos&pagina=1&tamanhoPagina=50",
+              "host": ["{{erpBaseUrl}}"],
+              "path": ["api", "atendimentos", "pagina"],
+              "query": [
+                { "key": "escopo", "value": "todos" },
+                { "key": "pagina", "value": "1" },
+                { "key": "tamanhoPagina", "value": "50" }
+              ]
+            },
+            "description": "Contrato de paginacao usado por SyncAndCleanRange e pela busca por linkWhatsapp (le items e totalPaginas, com fallback para o endpoint legado /api/atendimentos)."
+          }
+        }
+      ]
+    }
+  ]
+}

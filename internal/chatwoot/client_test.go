@@ -484,6 +484,79 @@ func TestFetchConversationsStopsWhenActivityIsOlderThanWindow(t *testing.T) {
 	}
 }
 
+// TestFetchConversationsIgnoresActivityAfterWindowEnd garante o teto da janela: como a
+// listagem é pedida com sort_by=last_activity_at_desc, a primeira página pode trazer
+// conversas com atividade posterior a window.End (ex.: reabertas em dezembro). Elas são
+// ignoradas sem interromper a paginação, que segue descendo até alcançar a janela e o piso.
+func TestFetchConversationsIgnoresActivityAfterWindowEnd(t *testing.T) {
+	window := brWindow(10)
+	inWindow := brTime(2026, time.March, 10, 12, 0)
+	newer := brTime(2026, time.December, 18, 12, 0)
+	older := brTime(2026, time.March, 8, 12, 0)
+
+	page1 := buildConversations(1, 20, newer)
+	page2 := append(buildConversations(21, 39, inWindow), newConversation(40, older, older, older))
+
+	server, recorder := newJSONServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("page") {
+		case "1":
+			writeJSON(t, w, http.StatusOK, conversationsPayload(page1...))
+		case "2":
+			writeJSON(t, w, http.StatusOK, conversationsPayload(page2...))
+		default:
+			http.Error(w, "página inesperada", http.StatusNotFound)
+		}
+	})
+
+	client := newTestClient(t, server.URL, 4, 0)
+	client.SetConversationPageLookahead(1)
+
+	got, stats, err := client.FetchConversationsContextWithStats(context.Background(), window)
+	if err != nil {
+		t.Fatalf("erro inesperado: %v", err)
+	}
+	if len(got) != 19 {
+		t.Fatalf("conversas = %d, esperado 19 (página 1 toda após End deve ser ignorada)", len(got))
+	}
+	for _, conv := range got {
+		if conv.ID < 21 || conv.ID > 39 {
+			t.Fatalf("conversa %d não deveria entrar na janela", conv.ID)
+		}
+	}
+	if stats.StopReason != ConversationStopBeforeWindow || stats.StopPage != 2 {
+		t.Fatalf("parada = %q na página %d, esperado %q na página 2", stats.StopReason, stats.StopPage, ConversationStopBeforeWindow)
+	}
+	if reqs := len(recorder.snapshot()); reqs != 2 {
+		t.Fatalf("requisições de página = %d, esperado 2", reqs)
+	}
+}
+
+// TestFetchConversationsExcludesReopenedConversationAfterWindowEnd cobre o bug original:
+// uma conversa criada dentro da janela mas com atividade (last_activity_at) posterior a
+// window.End não pode ser capturada na auditoria do período.
+func TestFetchConversationsExcludesReopenedConversationAfterWindowEnd(t *testing.T) {
+	window := brWindow(10)
+	inWindow := brTime(2026, time.March, 10, 9, 0)
+	newer := brTime(2026, time.December, 18, 12, 0)
+
+	reopened := newConversation(154676, inWindow, newer, newer)
+	kept := newConversation(154677, inWindow, inWindow, inWindow)
+
+	server, _ := newJSONServer(t, func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, http.StatusOK, conversationsPayload(reopened, kept))
+	})
+
+	client := newTestClient(t, server.URL, 4, 0)
+
+	got, err := client.FetchConversations(window)
+	if err != nil {
+		t.Fatalf("erro inesperado: %v", err)
+	}
+	if len(got) != 1 || got[0].ID != 154677 {
+		t.Fatalf("esperada apenas a conversa 154677 na janela, obtidas: %v", conversationIDs(got))
+	}
+}
+
 func TestFetchConversationsTeamFilter(t *testing.T) {
 	tests := []struct {
 		name          string

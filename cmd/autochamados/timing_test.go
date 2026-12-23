@@ -85,6 +85,24 @@ func TestTimingSnapshotFormatSlowest(t *testing.T) {
 	}
 }
 
+func TestPreLLMRestUsesWallClockOnly(t *testing.T) {
+	// Fases medidas por wall-clock: o restante é o que sobra do total.
+	if got := preLLMRest(10*time.Second, 4*time.Second, 3*time.Second); got != 3*time.Second {
+		t.Fatalf("preLLMRest = %v, esperado 3s", got)
+	}
+	// Soma de fases maior que o total (fases concorrentes) nunca gera restante negativo.
+	if got := preLLMRest(time.Second, 5*time.Second, 7*time.Second); got != 0 {
+		t.Fatalf("preLLMRest com fases excedentes = %v, esperado 0", got)
+	}
+	// Fases negativas são ignoradas e total zero devolve zero.
+	if got := preLLMRest(0, 5*time.Second); got != 0 {
+		t.Fatalf("preLLMRest com total zero = %v, esperado 0", got)
+	}
+	if got := preLLMRest(2*time.Second, -time.Second, time.Second); got != time.Second {
+		t.Fatalf("preLLMRest com fase negativa = %v, esperado 1s", got)
+	}
+}
+
 func TestFormatSlowestPage(t *testing.T) {
 	if got := formatSlowestPage(chatwoot.ConversationListStats{}); got != "n/a" {
 		t.Fatalf("formatSlowestPage vazio = %q, esperado n/a", got)
